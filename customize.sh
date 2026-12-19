@@ -359,7 +359,7 @@ if [ -d "$CONFIG_PATH" ]; then
   ui_print "* Installing configuration into $DATA_DIR"
   [ -f "$CONFIG_PATH/dnscrypt-proxy.toml" ] || abort "Configuration file (.toml) is missing!"
   cp -f "$CONFIG_PATH/dnscrypt-proxy.toml" "$CONFIG_FILE" 2>/dev/null
-  for f in public-resolvers.md public-resolvers.md.minisig relays.md relays.md.minisig; do
+  for f in public-resolvers.md public-resolvers.md.minisig public-resolvers.md.minisig2 relays.md relays.md.minisig relays.md.minisig2; do
     [ -f "$CONFIG_PATH/$f" ] && cp -f "$CONFIG_PATH/$f" "$RESOLVERS_DIR/$f" 2>/dev/null
   done
   for f in $LIST_FILES blocked-names.txt; do

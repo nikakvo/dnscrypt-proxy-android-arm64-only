@@ -20,7 +20,7 @@ MODDIR="${MODDIR:-/data/adb/modules/$MODULE_ID}"
 #     dnscrypt-proxy.toml   the daemon's config (ipset-arm64 reads it HERE)
 #     settings.conf         module settings
 #     lists/                rule lists, the built blocklist, sources/ cache
-#     resolvers/            public-resolvers.md, relays.md (+ .minisig)
+#     resolvers/            public-resolvers.md, relays.md (+ .minisig, .minisig2)
 #     logs/                 dnscrypt-proxy.log, action.log
 #     state/                runtime files, cleared at boot
 #     backup/               toml before the last update, Private DNS record

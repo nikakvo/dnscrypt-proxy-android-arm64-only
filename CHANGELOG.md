@@ -1,5 +1,22 @@
 # Changelog
 
+## 2.1.22
+
+**dnscrypt-proxy updated to the official [2.1.22](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.22) release:**
+
+* The cache no longer hands out answers fetched with the CD (checking disabled) bit to other apps. Stale answers served while a server is failing are no longer cached again as fresh ones, and the failing server is now penalized
+* UDP retries to DNSCrypt servers now work (before, the first attempt used up the whole timeout). This matters if you pick a DNSCrypt server; the module's default servers use DoH
+* Apps that don't support EDNS now get truncated answers instead of answers larger than 512 bytes
+* Lookups for `resolver.arpa` (used by apps to discover encrypted resolvers, RFC 9462) are answered locally with an empty reply instead of being sent upstream
+* IP rules (`allowed-ips.txt`, `blocked-ips.txt`) now match IPv6 addresses written in any form, and wildcard IP rules fall back to shorter prefixes. Inline comments starting with `#` are now stripped in all rule files
+* Resolver lists can now be signed with post-quantum Minisign 2 keys (`.minisig2` signature files)
+* Other upstream fixes (cloaking, DNS64, HTTP/3 with a proxy, ODoH relays, the local DoH server, `fallback_resolvers`, captive portal rules) touch features that are off in this module unless you turn them on in `dnscrypt-proxy.toml`
+* `dnscrypt-proxy.toml`: 2.1.22 adds no new settings. The only example change is the new post-quantum signing key in the remote source blocks, which this module keeps disabled; the commented-out blocks now carry the new key, and a short note explains the two signature formats. Your settings and lists carry over as they are
+* The resolver lists (`public-resolvers.md`, `relays.md`) are the current signed ones, now shipped with both signature files (`.minisig` and `.minisig2`). All resolvers in the WebUI's curated picks are still in the list
+* The module's scripts and WebUI are unchanged (the installer just also copies the new signature files)
+
+---
+
 ## 2.1.21
 
 **dnscrypt-proxy updated to the official [2.1.21](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.21) release:**
