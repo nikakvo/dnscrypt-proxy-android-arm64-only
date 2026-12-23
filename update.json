@@ -1,6 +1,6 @@
 {
-  "version": "2.1.22",
-  "versionCode": 58,
-  "zipUrl": "https://github.com/nikakvo/dnscrypt-proxy-android-arm64-only/releases/download/v2.1.22/dnscrypt-proxy-v2.1.22.zip",
+  "version": "2.1.22-r1",
+  "versionCode": 59,
+  "zipUrl": "https://github.com/nikakvo/dnscrypt-proxy-android-arm64-only/releases/download/v2.1.22-r1/dnscrypt-proxy-v2.1.22-r1.zip",
   "changelog": "https://raw.githubusercontent.com/nikakvo/dnscrypt-proxy-android-arm64-only/main/CHANGELOG.md"
 }
