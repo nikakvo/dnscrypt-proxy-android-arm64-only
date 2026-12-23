@@ -938,13 +938,15 @@ V6C_OUT=DNSC_V6C_OUT
 # and carries no app data; hop limit 255 is what RFC 4861 requires of it.
 V6ND=DNSC_V6ND
 V6ND_TYPES="133 134 135 136 137"
-V6C_FILE="$STATE_DIR/v6_carrier"     # line 1: ip rule signature, 2: time, 3: "iface:KIND ..."
+V6C_FILE="$STATE_DIR/v6_carrier"     # line 1: ip rule signature, 2: time, 3: "iface:KIND ...", 4: time of the last rule change
 V6C_RECHECK=300                      # dumpsys at least this often (s), on top of rule changes
+V6C_SETTLE=30                        # s after a rule change: dumpsys every tick (line 4 = time of the change)
 
 # Parses dumpsys lines on stdin -> "iface:KIND" per line (KIND = first
-# carrier capability found).
+# carrier capability found). The line ANSWERED (v6c_detect) is passed on.
 v6c_parse() {
   while IFS= read -r _l; do
+    [ "$_l" = ANSWERED ] && { echo ANSWERED; continue; }
     case "$_l" in *"Transports: CELLULAR"*) ;; *) continue ;; esac
     case "$_l" in *"Capabilities: "*) ;; *) continue ;; esac
     case "$_l" in *"InterfaceName: "*) ;; *) continue ;; esac
@@ -962,18 +964,34 @@ v6c_parse() {
   unset _l _caps _kind _k _if
 }
 
+# Returns 1 when dumpsys gave no answer at all (busy system, timeout): that
+# says nothing about the networks and must not close the carrier's IPv6.
+# The text is only ever piped: it is larger (166 KB on the phone) than one
+# argument of a program may be (128 KB), and printf is a program in mksh.
 v6c_detect() {
-  if command -v timeout >/dev/null 2>&1; then
+  _vd=$(if command -v timeout >/dev/null 2>&1; then
     timeout 10 dumpsys connectivity 2>/dev/null
   else
     dumpsys connectivity 2>/dev/null
-  fi | grep '^ *NetworkAgentInfo{' | v6c_parse | sort -u
+  fi | awk '/^ *NetworkAgentInfo\{/ { print } END { if (NR) print "ANSWERED" }' | v6c_parse | sort -u)
+  case "$_vd" in *ANSWERED*) ;; *) unset _vd; return 1 ;; esac
+  for _vl in $_vd; do [ "$_vl" = ANSWERED ] || echo "$_vl"; done
+  unset _vd _vl
+  return 0
 }
 
-# Cheap change detector, read every tick: netd adds `ip rule` lines for
-# every network it creates (lookup <iface>), the IMS one included.
+# Cheap change detector, read every tick: netd adds a 16000 rule for every
+# network it creates (fwmark with the netId, lookup <iface>), the IMS one
+# included. The netId belongs in it: rmnet names are used again, and after a
+# reconnect IMS and mobile data can swap theirs - the same names, but the
+# carrier's IPv6 would stay open on the wrong interface. The names of all
+# rules stay in it as well (as before).
 _v6c_sig() {
-  ip -6 rule 2>/dev/null | sed -n 's/.* lookup \([^ ]*\).*/\1/p' | sort -u | awk '{ printf "%s ", $0 }'
+  ip -6 rule 2>/dev/null | awk '
+    { l = ""; m = ""; for (i = 1; i < NF; i++) { if ($i == "lookup") l = $(i + 1); if ($i == "fwmark") m = $(i + 1) } }
+    l == "" { next }
+    $1 == "16000:" { print l "@" m; next }
+    { print l }' | sort -u | awk '{ printf "%s ", $0 }'
 }
 
 # The cached list ("iface:KIND iface:KIND"), empty when none.
@@ -984,7 +1002,8 @@ v6c_list() {
 # Make the chains, the jumps and the per-interface ACCEPTs match Android's
 # current carrier networks. Every watchdog tick in IPv4-only mode, and from
 # ip6_stack_off with "force". Calls dumpsys only when the ip rule signature
-# changed, after V6C_RECHECK seconds, on force, or when the chains are off.
+# changed (and for V6C_SETTLE seconds after that), after V6C_RECHECK seconds,
+# on force, or when the chains are off.
 # The watchdog and ctl.sh (an IP-mode switch from the WebUI) can both run
 # this at the same moment: one flushed the chains while the other filled
 # them, and the carrier ACCEPT could be missing until the next tick (seen in
@@ -1054,20 +1073,35 @@ _v6c_sync() {
 
   _vs_sig=$(_v6c_sig)
   _vs_now=$(mono_now)   # per-boot file: monotonic, not the wall clock
-  _vs_osig=""; _vs_ot=0; _vs_old=""
+  _vs_osig=""; _vs_ot=0; _vs_old=""; _vs_ch=0
   if [ -f "$V6C_FILE" ]; then
     _vs_osig=$(sed -n 1p "$V6C_FILE" 2>/dev/null)
     _vs_ot=$(sed -n 2p "$V6C_FILE" 2>/dev/null)
     _vs_old=$(sed -n 3p "$V6C_FILE" 2>/dev/null)
+    _vs_ch=$(sed -n 4p "$V6C_FILE" 2>/dev/null)
   fi
   case "$_vs_ot" in '' | *[!0-9]*) _vs_ot=0 ;; esac
   [ "$_vs_ot" -gt "$_vs_now" ] && _vs_ot=0
+  # When the networks last changed. netd has the rule of a new network before
+  # Android lists it with its capabilities, so one look right at the change
+  # can miss it: look again at every tick for V6C_SETTLE seconds.
+  case "$_vs_ch" in '' | *[!0-9]*) _vs_ch=$_vs_now ;; esac
+  [ "$_vs_ch" -gt "$_vs_now" ] && _vs_ch=$_vs_now
+  [ "$_vs_sig" != "$_vs_osig" ] && _vs_ch=$_vs_now
   _vs_want=$_vs_old
   if [ "$_vs_force" = "force" ] || [ ! -f "$V6C_FILE" ] || [ "$_vs_sig" != "$_vs_osig" ] || \
-     [ $((_vs_now - _vs_ot)) -ge "$V6C_RECHECK" ]; then
+     [ $((_vs_now - _vs_ot)) -ge "$V6C_RECHECK" ] || [ $((_vs_now - _vs_ch)) -lt "$V6C_SETTLE" ]; then
     if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
-      _vs_want=$(v6c_detect | awk '{ printf "%s%s", (NR > 1 ? " " : ""), $0 }')
-      printf '%s\n%s\n%s\n' "$_vs_sig" "$_vs_now" "$_vs_want" > "$V6C_FILE" 2>/dev/null
+      if _vs_det=$(v6c_detect); then
+        _vs_want=""; for _vs_e in $_vs_det; do _vs_want="$_vs_want${_vs_want:+ }$_vs_e"; done
+        printf '%s\n%s\n%s\n%s\n' "$_vs_sig" "$_vs_now" "$_vs_want" "$_vs_ch" > "$V6C_FILE" 2>/dev/null
+      elif [ "$_vs_sig" != "$_vs_osig" ]; then
+        # No answer and other networks than before: an old interface name may
+        # be mobile data by now. Closed until dumpsys answers (next tick).
+        _vs_want=""
+      fi
+      # No answer, same networks: the list stays as it is, asked again at
+      # the next tick (nothing written).
     fi
     # Before boot_completed (post-fs-data: no system_server, and its 10 s
     # budget) nothing is written, so the watchdog asks again next tick.
@@ -1099,7 +1133,7 @@ _v6c_sync() {
     fi
   fi
   unset _vs_force _vs_fix _vs_c _vs_t _vs_p _vs_n _vs_sig _vs_now _vs_osig _vs_ot _vs_old _vs_want \
-        _vs_exp _vs_exp_s _vs_e _vs_have_in _vs_have_out
+        _vs_exp _vs_exp_s _vs_e _vs_have_in _vs_have_out _vs_ch _vs_det
   return 0
 }
 

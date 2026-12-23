@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.22-r1
+
+VoLTE in IPv4 only follows the carrier's network reliably.
+
+* **IPv4 only: the carrier's VoLTE network is followed at once when it changes** - the module keeps IPv6 open for the carrier's VoLTE network only. When that network and mobile data swapped their interface names after a reconnect, when Android listed it a moment late, or when Android did not answer once, VoLTE could stay blocked for up to 5 minutes - and in the first case the exception stayed on the mobile data interface meanwhile. The module now recognises every new network and looks again until the list is settled
+* Help: with two SIMs, a call on the SIM that does not carry your mobile data can stop the data until you hang up - in every IP mode, with or without this module
+* dnscrypt-proxy, the resolver lists, your settings and lists are unchanged
+
+---
+
 ## 2.1.22
 
 **dnscrypt-proxy updated to the official [2.1.22](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.22) release:**
