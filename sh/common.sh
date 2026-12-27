@@ -296,9 +296,18 @@ is_paused() { [ -f "$PAUSE_FILE" ] && [ "$(pause_left)" -gt 0 ]; }
 # After the module itself changes a file in $DATA_DIR, copy it to the
 # sdcard mirror and give both the same mtime, so the watchdog's next sync
 # does not mistake the module's own write for a user edit.
+#
+# The storage is there after the first unlock only. mkdir -p at early boot
+# used to make a stand-in /storage/emulated/0 that the real storage hides
+# later: the watchdog filled that one, and the mirror kept the old toml. So
+# nothing is written before the unlock; the marker (kept over a reboot) lets
+# seed_sdcard catch up.
+sd_ready() { [ -d "${SD_DIR%/*}/Android" ]; }
+SD_PENDING="$STATE_DIR/sd_pending"
 mirror_to_sd() { # <file name of the mirror, see data_path>
   _ms=$(data_path "$1")
   [ -f "$_ms" ] || { unset _ms; return 1; }
+  sd_ready || { echo 1 > "$SD_PENDING.$1"; unset _ms; return 1; } 2>/dev/null
   mkdir -p "$SD_DIR" 2>/dev/null || { unset _ms; return 1; }
   # the toml goes out with its monitoring password masked (sh/monitor.sh)
   if [ "$1" = dnscrypt-proxy.toml ]; then
@@ -307,7 +316,75 @@ mirror_to_sd() { # <file name of the mirror, see data_path>
     cp -f "$_ms" "$SD_DIR/$1" 2>/dev/null || { unset _ms; return 1; }
   fi
   touch -r "$SD_DIR/$1" "$_ms" 2>/dev/null
+  [ ! -f "$SD_PENDING.$1" ] || rm -f "$SD_PENDING.$1"
   unset _ms
+}
+
+# toml_bad_paths <toml> - prints every setting ("key = value") a config from
+# the sdcard may not bring in. Any app with file access can edit that copy,
+# and the daemon runs as root: a log_file pointing anywhere would make it
+# write there. Allowed:
+#   - files in the module's data folder and in the sdcard folder, no ".."
+#   - what the daemon writes: logs named *.log, resolver lists named *.md -
+#     so not the config, the settings or the lists either
+#   - /dev/stdout and /dev/stderr (the module's log)
+# Every string that looks like a path outside is refused, whatever its key.
+# Ways to write a string that this cannot read plainly (escapes, multi-line
+# strings, odd key names) are refused too; no setting needs them.
+toml_bad_paths() {
+  DNSC_DD="$DATA_DIR/" DNSC_SD="$SD_DIR/" awk '
+    function under(v, d) { return substr(v, 1, length(d)) == d }
+    function chk(v,  k) {
+      k = tolower(key)
+      if (k == "password" || k == "username" || k == "path" || k == "prometheus_path") return
+      if (v == "/dev/stdout" || v == "/dev/stderr") return
+      if (v ~ /^\// && !under(v, ENVIRON["DNSC_DD"]) && !under(v, ENVIRON["DNSC_SD"]) && !under(v, "/sdcard/dnscrypt-proxy/")) { bad(v); return }
+      if (v ~ /(^|\/)\.\.(\/|$)/) { bad(v); return }
+      if (v == "") return
+      if ((k == "file" || k == "log_file" || k == "tls_key_log_file") && v !~ /\.log$/) bad(v)
+      if (k == "cache_file" && v !~ /\.md$/) bad(v)
+    }
+    function bad(v) { print key " = " v }
+    {
+      s = $0
+      while (1) {
+        sub(/^[ \t\r]+/, "", s)
+        c = substr(s, 1, 1)
+        if (c == "" || c == "#") break
+        if (c == "\"" || c == "\047") {
+          if (substr(s, 1, 3) == c c c) { print "multi-line string in line " NR; exit }
+          s = substr(s, 2)
+          p = index(s, c)
+          if (!p) { print "open string in line " NR; exit }
+          t = substr(s, 1, p - 1); s = substr(s, p + 1)
+          if (c == "\"" && index(t, "\\")) { print "escape sequence in line " NR; exit }
+          r = s; sub(/^[ \t]+/, "", r)
+          if (substr(r, 1, 1) == "=") {
+            if (t !~ /^[A-Za-z0-9_.-]+$/) { print "key name in line " NR; exit }
+          } else chk(t)
+          last = t
+        } else if (match(s, /^[A-Za-z0-9_-]+/)) {
+          last = substr(s, 1, RLENGTH); s = substr(s, RLENGTH + 1)
+        } else {
+          if (index("[]{}=,.:+-", c) == 0) { print "unexpected character in line " NR; exit }
+          if (c == "=") key = last
+          s = substr(s, 2)
+        }
+      }
+    }' "$1"
+}
+
+# The config and its copies in backup/ hold the monitoring password: root
+# only. Every way of writing them ends here or in a chmod of its own; at
+# boot it also repairs files older versions left readable or writable.
+toml_perms() {
+  for _tp in "$CONFIG" "$BACKUP_DIR"/dnscrypt-proxy.toml*; do
+    [ -f "$_tp" ] || continue
+    chown 0:0 "$_tp" 2>/dev/null
+    chmod 0600 "$_tp" 2>/dev/null
+  done
+  unset _tp
+  return 0
 }
 
 # ── r22 layout migration ─────────────────────────────────────────────────────
@@ -441,6 +518,11 @@ fi
 # If rules.sh is missing, fail open rather than calling undefined functions
 # on every tick. No redirect is a worse privacy outcome, but a watchdog
 # spewing "not found" is a worse everything outcome.
+# Android's own ip: the busybox one prints the table's number instead of the
+# name, so the watchdog never knew the interface, and on mobile data it
+# thought there was no network at all.
+SYS_IP="${DNSC_IP:-/system/bin/ip}"
+[ -x "$SYS_IP" ] || SYS_IP=ip
 if [ -f "$MODDIR/sh/rules.sh" ]; then
   # shellcheck source=/dev/null
   . "$MODDIR/sh/rules.sh"
@@ -533,15 +615,22 @@ stop_daemon() {
   wake_watchdog
 }
 
-# The watchdog sleeps 10s between ticks. When ctl.sh stops the daemon for a
-# restart, an IP mode switch or new resolvers, it wakes the watchdog so the
-# daemon is back in a second instead of after up to ten. Only a watchdog
-# that registered itself in $WATCHDOG_WAKE (and so traps USR1) is woken:
-# to a watchdog without the trap, USR1 would be fatal.
+# The watchdog sleeps until something happens (service.sh, "Events"). When
+# ctl.sh stops the daemon for a restart, an IP mode switch or new resolvers,
+# it wakes the watchdog so the daemon is back within a second. A line in its
+# pipe, and USR1 for a watchdog that had to do without the pipe. Only one that
+# registered itself in $WATCHDOG_WAKE (and so traps USR1) is woken: to a
+# watchdog without the trap, USR1 would be fatal.
+#   wake   look at everything now
+#   ui     the WebUI is open: keep its numbers fresh for the next 25 s
 WATCHDOG_WAKE="$STATE_DIR/watchdog.wake"
-wake_watchdog() {
+WATCHDOG_FIFO="$STATE_DIR/watchdog.fifo"
+wake_watchdog() { # [wake|ui]
   _wp=$(cat "$WATCHDOG_WAKE" 2>/dev/null)
-  [ -n "$_wp" ] && [ "$_wp" != "$$" ] && [ "$_wp" = "$(watchdog_pid)" ] && kill -USR1 "$_wp" 2>/dev/null
+  if [ -n "$_wp" ] && [ "$_wp" != "$$" ] && [ "$_wp" = "$(watchdog_pid)" ]; then
+    if [ -p "$WATCHDOG_FIFO" ]; then echo "${1:-wake}" 2>/dev/null 1<>"$WATCHDOG_FIFO"
+    elif [ "${1:-wake}" = wake ]; then kill -USR1 "$_wp" 2>/dev/null; fi
+  fi
   unset _wp
   return 0
 }
@@ -665,30 +754,47 @@ has_live_interface() {
 #              Any reply at all means the daemon is alive. No reply means it
 #              is hung - and that is true whether or not there is internet.
 #
-#   resolution example.com A. Needs a working upstream. Tells "protected and
-#              working" apart from "running, but nothing gets resolved".
+#   resolution dnsc-probe-<number>.example.com A, a new number every time.
+#              Needs a working upstream. Tells "protected and working" apart
+#              from "running, but nothing gets resolved". A fixed name does
+#              not: the daemon answers it from its cache, and with a dead
+#              upstream even from an expired entry.
 #
 # Up to r11 only the second existed, and it only ran at startup, so a daemon
 # that held the port but stopped answering was never restarted.
 _pkt_live()    { printf '\253\316\001\000\000\001\000\000\000\000\000\000\016dnscrypt-probe\007invalid\000\000\001\000\001'; }
-_pkt_resolve() { printf '\253\315\001\000\000\001\000\000\000\000\000\000\007example\003com\000\000\001\000\001'; }
+_pkt_resolve() { printf '\253\315\001\000\000\001\000\000\000\000\000\000\025%s\007example\003com\000\000\001\000\001' "$PROBE_LABEL"; }
+
+# Always 21 characters (the \025 above); the WebUI hides exactly this shape.
+# Centiseconds since boot: two probes never share one, and the daemon's
+# cache does not outlive a boot.
+PROBE_LABEL=""
+_probe_label_new() {
+  PROBE_LABEL="000000000$(cs_now)"
+  while [ "${#PROBE_LABEL}" -gt 10 ]; do PROBE_LABEL=${PROBE_LABEL#?}; done
+  PROBE_LABEL="dnsc-probe-$PROBE_LABEL"
+}
 
 PROBE_TOOL=""
 PROBE_NS=""
 PROBE_PROVEN=0
 PROBE_CANDIDATES="-"
 Q_LEN=0
+Q_RCODE=""
 PROBE_COUNT_FILE="$STATE_DIR/probe_queries"
 
 # Every probe is a real query, and dnscrypt-proxy counts it in its totals.
 # Keep a tally since the daemon started, so the dashboard can subtract the
 # module's own traffic. start_daemon resets it. read/echo only: no spawns.
-_count_probe() {
-  _pc=0
-  [ -f "$PROBE_COUNT_FILE" ] && read -r _pc 2>/dev/null < "$PROBE_COUNT_FILE"
+# Two numbers: all probes, and those that went to a server (resolution) -
+# the daemon counts each of these as a cache miss.
+_count_probe() { # <1 = went to a server>
+  _pc=0; _pu=0
+  [ -f "$PROBE_COUNT_FILE" ] && read -r _pc _pu 2>/dev/null < "$PROBE_COUNT_FILE"
   case "$_pc" in '' | *[!0-9]*) _pc=0 ;; esac
-  echo $((_pc + 1)) > "$PROBE_COUNT_FILE" 2>/dev/null
-  unset _pc
+  case "$_pu" in '' | *[!0-9]*) _pu=0 ;; esac
+  echo "$((_pc + 1)) $((_pu + ${1:-0}))" > "$PROBE_COUNT_FILE" 2>/dev/null
+  unset _pc _pu
 }
 
 # How to make a UDP netcat stop waiting for the reply. The two netcats on
@@ -701,7 +807,9 @@ _count_probe() {
 # r12 passed -w to both: with Android's own nc as the only UDP-capable
 # tool, the first probe never returned and the watchdog stopped ticking.
 # The flag is chosen from the tool's own help, and `timeout` (toybox and
-# busybox both have it) is a second guard around every probe.
+# busybox both have it) ends every probe: busybox nc waits twice its -w, also
+# after the reply, so 3 s used to be 5 and a lost connection could show after
+# 26 s instead of 20.
 _nc_wait_flag() { # <nc command...> -> q or w
   if { "$@" --help; "$@" -h; } 2>&1 | grep -qE '^[[:space:]]*-q[[:space:]]'; then echo q; else echo w; fi
 }
@@ -711,21 +819,19 @@ NC_FLAG_nc=""
 _nc_run() { # <wait> <nc command...>   stdin: packet, stdout: reply
   _w=$1; shift
   if command -v timeout >/dev/null 2>&1; then
-    timeout "$((_w + 2))" "$@" 2>/dev/null
+    timeout "$_w" "$@" 2>/dev/null
   else
     "$@" 2>/dev/null
   fi
 }
 
+# Prints the reply as decimal bytes: it has NULs, which no shell variable keeps.
 _nc_query() { # <tool> <packet-fn> <wait-seconds>
   case "$1" in
     bbnc)
-      [ -n "$NC_FLAG_bbnc" ] || NC_FLAG_bbnc=$(_nc_wait_flag "$BB" nc)
-      "$2" | _nc_run "$3" "$BB" nc -u "-$NC_FLAG_bbnc" "$3" "$LISTEN_ADDR" "$LISTEN_PORT" | wc -c ;;
+      "$2" | _nc_run "$3" "$BB" nc -u "-$NC_FLAG_bbnc" "$3" "$LISTEN_ADDR" "$LISTEN_PORT" | od -An -v -tu1 ;;
     nc)
-      [ -n "$NC_FLAG_nc" ] || NC_FLAG_nc=$(_nc_wait_flag nc)
-      "$2" | _nc_run "$3" nc -u "-$NC_FLAG_nc" "$3" "$LISTEN_ADDR" "$LISTEN_PORT" | wc -c ;;
-    *)    echo 0 ;;
+      "$2" | _nc_run "$3" nc -u "-$NC_FLAG_nc" "$3" "$LISTEN_ADDR" "$LISTEN_PORT" | od -An -v -tu1 ;;
   esac
 }
 
@@ -749,11 +855,12 @@ _probe_candidates() {
   return 0
 }
 
-# Sets Q_LEN to the size of the reply (0 = silence). Returns 1 when there is
+# Sets Q_LEN to the size of the reply (0 = silence) and Q_RCODE to its
+# response code (0 = NOERROR, 3 = NXDOMAIN). Returns 1 when there is
 # no UDP-capable tool at all. Once a tool has produced a reply it is kept
 # for the rest of the session, so a hung daemon costs one timeout, not two.
 dns_query() { # <packet-fn> <wait-seconds>
-  Q_LEN=0
+  Q_LEN=0; Q_RCODE=""
   if [ -n "$PROBE_TOOL" ]; then
     _tools=$PROBE_TOOL
   else
@@ -762,21 +869,31 @@ dns_query() { # <packet-fn> <wait-seconds>
   fi
   if [ -z "$_tools" ]; then unset _tools; return 1; fi
   for _t in $_tools; do
-    _n=$(_nc_query "$_t" "$1" "$2")
-    _n=$((_n + 0))
+    # worked out once - here, not in _nc_query: that runs in a $( ), where
+    # the answer was lost and looked up again for every single probe
+    case "$_t" in
+      bbnc) [ -n "$NC_FLAG_bbnc" ] || NC_FLAG_bbnc=$(_nc_wait_flag "$BB" nc) ;;
+      nc)   [ -n "$NC_FLAG_nc" ] || NC_FLAG_nc=$(_nc_wait_flag nc) ;;
+    esac
+    _n=0; _rc=""
+    for _b in $(_nc_query "$_t" "$1" "$2"); do
+      _n=$((_n + 1))
+      [ "$_n" -eq 4 ] && _rc=$((_b & 15))
+    done
     # The packet was sent whether or not a reply came back (the tool was
     # checked for UDP support), and dnscrypt-proxy counts it either way.
     # r12 only counted unanswered probes once the tool had been proven, so
     # the queries of a daemon still starting up stayed in the totals.
-    _count_probe
+    if [ "$1" = _pkt_resolve ]; then _count_probe 1; else _count_probe 0; fi
     if [ "$_n" -gt 0 ]; then
       Q_LEN=$_n
+      Q_RCODE=$_rc
       PROBE_TOOL=$_t
       PROBE_PROVEN=1
       break
     fi
   done
-  unset _tools _t _n
+  unset _tools _t _n _b _rc
   return 0
 }
 
@@ -789,7 +906,7 @@ _silent_or_unknown() {
 
 # LIVENESS = ok | silent | unknown
 probe_liveness() {
-  if dns_query _pkt_live 1; then
+  if dns_query _pkt_live 2; then
     if [ "$Q_LEN" -ge 12 ]; then LIVENESS=ok; else LIVENESS=$(_silent_or_unknown); fi
   else
     LIVENESS=unknown
@@ -797,31 +914,57 @@ probe_liveness() {
 }
 
 # RESOLVING = ok | noanswer | silent | unknown
-#   ok        a reply larger than the 29-byte question: it carries an answer
-#   noanswer  a reply, but no answer in it (SERVFAIL / upstream unreachable)
+#   ok        the servers answered: NOERROR, or NXDOMAIN (the made-up name
+#             does not have to exist)
+#   noanswer  any other reply (SERVFAIL / upstream unreachable), or no
+#             network at all - then nothing is asked
 #   silent    no reply at all, from a probe that has worked before
 #   unknown   nothing on this device can ask, or the tool was never proven
-probe_resolution() { # [wait-seconds, default 3]
+#
+# Silence after the normal 3 s is not a result yet: the daemon gives a
+# server 5 s (timeout in the toml) before it answers with an error, so one
+# slow answer used to show as "Degraded" with working DNS. Ask once more and
+# wait those 5 s: what has not come by then is an error or silence.
+# Worst case for the status: 10 s to the next tick + 3 + 5 + the rule checks.
+PROBE_LONG=5
+probe_resolution() { # [wait-seconds, default 3 and a second, longer look]
+  if ! has_live_interface; then
+    Q_LEN=0; Q_RCODE=""
+    RESOLVING=noanswer
+    return 0
+  fi
+  _probe_label_new
   if dns_query _pkt_resolve "${1:-3}"; then
-    if [ "$Q_LEN" -gt 29 ]; then
-      RESOLVING=ok
-    elif [ "$Q_LEN" -gt 0 ]; then
-      RESOLVING=noanswer
-    else
-      RESOLVING=$(_silent_or_unknown)
+    if [ "$Q_LEN" -eq 0 ] && [ -z "$1" ] && [ "$PROBE_PROVEN" -eq 1 ]; then
+      _probe_label_new
+      dns_query _pkt_resolve "$PROBE_LONG"
     fi
+    case "$Q_RCODE" in
+      0 | 3) RESOLVING=ok ;;
+      '')    RESOLVING=$(_silent_or_unknown) ;;
+      *)     RESOLVING=noanswer ;;
+    esac
     return 0
   fi
   # No UDP netcat anywhere. nslookup goes to :53, so this path relies on
   # the redirect, and it can only say yes or "could not tell".
-  _count_probe
-  if [ -n "$BB" ] && "$BB" nslookup example.com 127.0.0.1 >/dev/null 2>&1; then
+  if [ -n "$BB" ] && _ns_ok "$BB" nslookup; then
     RESOLVING=ok; PROBE_NS="busybox nslookup"
-  elif command -v nslookup >/dev/null 2>&1 && nslookup example.com 127.0.0.1 >/dev/null 2>&1; then
+  elif command -v nslookup >/dev/null 2>&1 && _ns_ok nslookup; then
     RESOLVING=ok; PROBE_NS="nslookup"
   else
     RESOLVING=unknown
   fi
+}
+
+# "NXDOMAIN" is an answer too, but nslookup reports it as an error.
+_ns_ok() { # <nslookup command...>
+  _probe_label_new
+  _count_probe 1
+  _no=$("$@" "$PROBE_LABEL.example.com" 127.0.0.1 2>&1) && { unset _no; return 0; }
+  case "$_no" in *NXDOMAIN*) unset _no; return 0 ;; esac
+  unset _no
+  return 1
 }
 
 probe_label() { echo "${PROBE_TOOL:-${PROBE_NS:-none}}"; }
@@ -914,8 +1057,8 @@ ip6_stack_on() {
   ip6tables -P INPUT   ACCEPT 2>/dev/null
   ip6tables -P OUTPUT  ACCEPT 2>/dev/null
   ip6tables -P FORWARD ACCEPT 2>/dev/null
-  ip6tables -D INPUT  -i lo -j ACCEPT 2>/dev/null
-  ip6tables -D OUTPUT -o lo -j ACCEPT 2>/dev/null
+  while ip6tables -D INPUT  -i lo -j ACCEPT 2>/dev/null; do :; done
+  while ip6tables -D OUTPUT -o lo -j ACCEPT 2>/dev/null; do :; done
   ipt_snap_stale
 }
 
@@ -942,8 +1085,29 @@ V6C_FILE="$STATE_DIR/v6_carrier"     # line 1: ip rule signature, 2: time, 3: "i
 V6C_RECHECK=300                      # dumpsys at least this often (s), on top of rule changes
 V6C_SETTLE=30                        # s after a rule change: dumpsys every tick (line 4 = time of the change)
 
+# Android's networks: the NetworkAgentInfo lines of `dumpsys connectivity`,
+# then the line ANSWERED - only when it really answered. Nothing at all, a
+# timeout or a dump cut off in the middle says nothing about the networks
+# (a cut-off dump looks like "that network is gone").
+# The text is only ever piped: it is larger (166 KB on the phone) than one
+# argument of a program may be (128 KB), and printf is a program in mksh.
+conn_agents() {
+  { if command -v timeout >/dev/null 2>&1; then
+      timeout 10 dumpsys connectivity 2>/dev/null
+    else
+      dumpsys connectivity 2>/dev/null
+    fi
+    printf '\nDNSC_RC %s\n' "$?"
+  } | awk '
+    /^DNSC_RC [0-9]+$/ { rc = $2; next }
+    /^\*\*\* SERVICE .*DUMP TIMEOUT/ { bad = 1 }
+    NF { n++ }
+    /^ *NetworkAgentInfo\{/ { print }
+    END { if (n && !bad && rc != 124 && rc != 137 && rc != 143) print "ANSWERED" }'
+}
+
 # Parses dumpsys lines on stdin -> "iface:KIND" per line (KIND = first
-# carrier capability found). The line ANSWERED (v6c_detect) is passed on.
+# carrier capability found). The line ANSWERED (conn_agents) is passed on.
 v6c_parse() {
   while IFS= read -r _l; do
     [ "$_l" = ANSWERED ] && { echo ANSWERED; continue; }
@@ -966,14 +1130,8 @@ v6c_parse() {
 
 # Returns 1 when dumpsys gave no answer at all (busy system, timeout): that
 # says nothing about the networks and must not close the carrier's IPv6.
-# The text is only ever piped: it is larger (166 KB on the phone) than one
-# argument of a program may be (128 KB), and printf is a program in mksh.
 v6c_detect() {
-  _vd=$(if command -v timeout >/dev/null 2>&1; then
-    timeout 10 dumpsys connectivity 2>/dev/null
-  else
-    dumpsys connectivity 2>/dev/null
-  fi | awk '/^ *NetworkAgentInfo\{/ { print } END { if (NR) print "ANSWERED" }' | v6c_parse | sort -u)
+  _vd=$(conn_agents | v6c_parse | sort -u)
   case "$_vd" in *ANSWERED*) ;; *) unset _vd; return 1 ;; esac
   for _vl in $_vd; do [ "$_vl" = ANSWERED ] || echo "$_vl"; done
   unset _vd _vl
@@ -1010,21 +1168,22 @@ v6c_list() {
 # the harness). A short mkdir lock serialises them; the snapshot is read
 # fresh inside it.
 V6C_LOCK="$STATE_DIR/v6c.lock"
-_v6c_lock() {
+_pid_lock() { # <lock dir>
   _vl=0
-  while ! mkdir "$V6C_LOCK" 2>/dev/null; do
-    _vp=""; read -r _vp 2>/dev/null < "$V6C_LOCK/pid"
+  while ! mkdir "$1" 2>/dev/null; do
+    _vp=""; read -r _vp 2>/dev/null < "$1/pid"
     # holder gone (killed, crashed): take it over at once
-    if [ -n "$_vp" ] && ! kill -0 "$_vp" 2>/dev/null; then rm -rf "$V6C_LOCK"; continue; fi
+    if [ -n "$_vp" ] && ! kill -0 "$_vp" 2>/dev/null; then rm -rf "$1"; continue; fi
     _vl=$((_vl + 1))
     if [ "$_vl" -ge 50 ]; then   # ~5 s: holder hung - take it over
-      rm -rf "$V6C_LOCK"; mkdir "$V6C_LOCK" 2>/dev/null; break
+      rm -rf "$1"; mkdir "$1" 2>/dev/null; break
     fi
     sleep 0.1 2>/dev/null || sleep 1
   done
-  echo "$$" > "$V6C_LOCK/pid" 2>/dev/null
+  echo "$$" > "$1/pid" 2>/dev/null
   unset _vl _vp
 }
+_v6c_lock() { _pid_lock "$V6C_LOCK"; }
 _v6c_unlock() { rm -rf "$V6C_LOCK" 2>/dev/null; }
 
 v6c_sync() {
@@ -1036,6 +1195,7 @@ v6c_sync() {
   return $_vs_rc
 }
 
+V6C_BUSY=1   # 1 = the next tick has to look again (read by service.sh)
 _v6c_sync() {
   _vs_force=${1:-}
   ipt_snap
@@ -1107,6 +1267,10 @@ _v6c_sync() {
     # budget) nothing is written, so the watchdog asks again next tick.
   fi
 
+  V6C_BUSY=0
+  if [ ! -f "$V6C_FILE" ] || [ $((_vs_now - _vs_ch)) -lt "$V6C_SETTLE" ] || \
+     [ "$_vs_sig" != "$(sed -n 1p "$V6C_FILE" 2>/dev/null)" ]; then V6C_BUSY=1; fi
+
   # Chain content = exactly one ACCEPT per wanted interface.
   _vs_exp=""
   for _vs_e in $_vs_want; do _vs_exp="$_vs_exp${_vs_exp:+ }${_vs_e%%:*}"; done
@@ -1151,6 +1315,22 @@ v6c_teardown() {
   _v6c_unlock
 }
 
+# sed -i on the live toml, then the sdcard mirror. Early in boot there is no
+# sdcard yet and the clock can still say 1970: the toml then looked older
+# than its mirror, the first sync took the mirror for a user edit and
+# restarted the daemon (first boot after every update). So a change never
+# makes the file older than it was.
+_toml_sed() { # <sed arguments...>
+  _tt=$(mtime_of "$CONFIG")
+  touch -r "$CONFIG" "$STATE_DIR/.toml_time" 2>/dev/null
+  sed -i "$@" "$CONFIG"
+  mirror_to_sd dnscrypt-proxy.toml
+  # storage still locked: keep the old time, a newer edit waiting there wins
+  { ! sd_ready || [ "$(mtime_of "$CONFIG")" -lt "$_tt" ]; } && touch -r "$STATE_DIR/.toml_time" "$CONFIG" 2>/dev/null
+  rm -f "$STATE_DIR/.toml_time"
+  unset _tt
+}
+
 # r22: list files live in lists/, resolver lists in resolvers/. A toml from
 # before (an old copy edited on the sdcard, a restored backup) still names
 # them bare - point those keys at the new folders. Only a bare file name is
@@ -1159,11 +1339,9 @@ v6c_teardown() {
 toml_fix_paths() {
   [ -f "$CONFIG" ] || return 1
   grep -qE "^[[:space:]]*((blocked|allowed)_(names|ips)_file|cache_file)[[:space:]]*=[[:space:]]*['\"][^/'\"]+['\"]" "$CONFIG" 2>/dev/null || return 1
-  sed -i -E \
+  _toml_sed -E \
     -e "s#^([[:space:]]*(blocked|allowed)_(names|ips)_file[[:space:]]*=[[:space:]]*)(['\"])([^/'\"]+)(['\"])#\1\4lists/\5\6#" \
-    -e "s#^([[:space:]]*cache_file[[:space:]]*=[[:space:]]*)(['\"])([^/'\"]+)(['\"])#\1\2resolvers/\3\4#" \
-    "$CONFIG"
-  mirror_to_sd dnscrypt-proxy.toml
+    -e "s#^([[:space:]]*cache_file[[:space:]]*=[[:space:]]*)(['\"])([^/'\"]+)(['\"])#\1\2resolvers/\3\4#"
   log_info "config: list paths pointed to lists/ and resolvers/ (r22 layout)"
   return 0
 }
@@ -1183,8 +1361,7 @@ toml_apply_ip_mode() { # <v6 listener 0|1> <block_ipv6 true|false>
   _changed=1
   if [ "$(grep -m1 '^listen_addresses' "$CONFIG")" != "$_la" ] || \
      [ "$(grep -m1 '^block_ipv6' "$CONFIG")" != "$_b6" ]; then
-    sed -i "s|^listen_addresses[[:space:]]*=.*|$_la|; s|^block_ipv6[[:space:]]*=.*|$_b6|" "$CONFIG"
-    mirror_to_sd dnscrypt-proxy.toml
+    _toml_sed "s|^listen_addresses[[:space:]]*=.*|$_la|; s|^block_ipv6[[:space:]]*=.*|$_b6|"
     _changed=0
   fi
   unset _la _b6
@@ -1200,7 +1377,19 @@ toml_apply_ip_mode() { # <v6 listener 0|1> <block_ipv6 true|false>
 # daemon is asked to listen on it (binding a missing address kills it).
 # Disabling: config first, so the daemon stops listening on ::1 before
 # loopback loses it.
+#
+# One at a time with the watchdog's IPv6 upkeep (service.sh): the mode file
+# is written last, so during a switch from the WebUI the watchdog still read
+# "ipv4", found the policies already open and closed them again - IPv6 then
+# stayed blocked in a mode that allows it - or added the loopback rules twice.
+IPM_LOCK="$STATE_DIR/ipmode.lock"
 apply_ip_mode() {
+  _pid_lock "$IPM_LOCK"
+  _apply_ip_mode
+  rm -rf "$IPM_LOCK" 2>/dev/null
+  return 0
+}
+_apply_ip_mode() {
   APPLY_RESTART=0
   toml_fix_paths && APPLY_RESTART=1
   _v6nat=0
@@ -1315,7 +1504,7 @@ net_refresh_for_ipv6() {
 # rule ("31000: from all fwmark 0x0/0xffff iif lo lookup <iface>"). Hotspot,
 # VPN and IMS interfaces also have addresses and must not count (r17).
 net_default_iface() {
-  ip rule 2>/dev/null | awk '/fwmark 0(x0)?\/0xffff iif lo lookup/ { print $NF; exit }'
+  "$SYS_IP" rule 2>/dev/null | awk '/fwmark 0(x0)?\/0xffff iif lo lookup/ { print $NF; exit }'
 }
 net_has_ipv4() {
   _ni=$(net_default_iface)

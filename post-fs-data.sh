@@ -17,6 +17,7 @@ fi
 # or older moves what the old version kept elsewhere in /data/adb - before
 # the settings are read.
 layout_migrate
+toml_perms
 load_settings
 mkdir -p "$STATE_DIR" "$LISTS_DIR" "$LOGS_DIR" "$BACKUP_DIR" "$RESOLVERS_DIR"
 
@@ -35,12 +36,13 @@ rm -f "$STATE_DIR/ipv6_killswitch_lifted" \
       "$STATE_DIR/probe_queries" "$STATE_DIR/ip_mode_applied" "$STATE_DIR/v6_carrier" \
       "$STATE_DIR/ip6_nat" "$STATE_DIR/paused_until" \
       "$STATE_DIR/update.pending" "$STATE_DIR/watchdog.wake" \
+      "$STATE_DIR/watchdog.fifo" "$STATE_DIR/watchdog.feeds" \
       "$STATE_DIR/hotspot_applied" "$STATE_DIR/ipt_wait" "$STATE_DIR/owner_match_ok" \
       "$STATE_DIR/captive" "$STATE_DIR/captive_rules" "$STATE_DIR/captive_uids"
 # A lock or a half-finished build from before the reboot is meaningless now,
 # and the pid inside the lock may already belong to something else.
 rm -rf "$STATE_DIR/blocklist.lock" "$LISTS_DIR/sources/.work" \
-       "$STATE_DIR/hotspot.lock" "$STATE_DIR/v6c.lock" 2>/dev/null
+       "$STATE_DIR/hotspot.lock" "$STATE_DIR/v6c.lock" "$STATE_DIR/dns_rules.lock" "$STATE_DIR/ipmode.lock" 2>/dev/null
 
 # -----------------------------------------------
 # DNS rules. Flush first so a reload never stacks duplicates and rules

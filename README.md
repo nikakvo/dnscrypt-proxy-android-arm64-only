@@ -2,7 +2,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/ARM64-only-green?style=flat-square" />
-  <img src="https://img.shields.io/badge/v2.1.22--r1-blue?style=flat-square" />
+  <img src="https://img.shields.io/badge/v2.1.22--r2-blue?style=flat-square" />
   <img src="https://img.shields.io/badge/SukiSU%20%2F%20KernelSU%20%2F%20Magisk-compatible-brightgreen?style=flat-square" />
   <img src="https://img.shields.io/badge/WebUI-built%20in-00ff88?style=flat-square" />
 </p>
@@ -247,7 +247,7 @@ internet
 
 ## Uninstall
 
-Remove the module in your root manager and reboot. All firewall rules are removed, IPv6 and Android Private DNS are restored, and the module's files are deleted.
+Remove the module in your root manager and reboot. All firewall rules are removed, IPv6 and Android Private DNS are restored, and the module's files are deleted (the folder on the sdcard after you unlock the phone).
 
 ---
 

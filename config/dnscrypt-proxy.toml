@@ -1099,7 +1099,9 @@ privacy_level = 1
 ## Maximum number of recent query log entries to keep in memory
 ## Helps control memory usage on high-traffic servers
 ## Default: 100
-# max_query_log_entries = 100
+## MODULE NOTE: 400, because the module's own health checks (hidden in the
+## WebUI) are in this list too and would push the real queries out of it.
+max_query_log_entries = 400
 
 ## Maximum memory usage in MB for recent query logs
 ## Automatic cleanup when limit is exceeded

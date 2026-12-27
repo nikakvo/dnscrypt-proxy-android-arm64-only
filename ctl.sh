@@ -42,8 +42,22 @@ health_get() { # <key>
   sed -n "s/^$1=//p" "$HEALTH_FILE" 2>/dev/null | head -n 1
 }
 
+# The watchdog sleeps while nothing happens: tell it that somebody is looking,
+# and wait a moment for new numbers when the last ones are old.
+health_fresh() {
+  wake_watchdog ui
+  _ht=$(health_get tick_at); _hn=0
+  [ $(( $(mono_now) - ${_ht:-0} )) -gt 12 ] || { unset _ht _hn; return 0; }
+  while [ "$_hn" -lt 10 ] && [ "$(health_get tick_at)" = "$_ht" ]; do
+    sleep 0.1 2>/dev/null || break
+    _hn=$((_hn + 1))
+  done
+  unset _ht _hn
+}
+
 # ── status ───────────────────────────────────────────────────────────────────
 cmd_status() {
+  health_fresh
   _now=$(mono_now)
 
   echo "version=$(sed -n 's/^version=//p' "$MODPROP" 2>/dev/null)"
@@ -396,6 +410,7 @@ fetch_metrics_json() {
 # expensive checks (iptables, settings) are in `status`, which the System
 # tab asks for less often.
 cmd_poll() {
+  health_fresh
   _now=$(mono_now)
   _dp=$(daemon_pid)
   _started=$(health_get daemon_started)
@@ -415,9 +430,11 @@ cmd_poll() {
   echo "blocklist_domains=$(blocklist_domains)"
   echo "blocklist_updated=$(cat "$LAST_UPDATE_FILE" 2>/dev/null)"
   echo "update_running=$(update_running && echo 1 || echo 0)"
-  _pq=0; [ -f "$PROBE_COUNT_FILE" ] && read -r _pq 2>/dev/null < "$PROBE_COUNT_FILE"
+  _pq=0; _pqu=0; [ -f "$PROBE_COUNT_FILE" ] && read -r _pq _pqu 2>/dev/null < "$PROBE_COUNT_FILE"
   case "$_pq" in '' | *[!0-9]*) _pq=0 ;; esac
+  case "$_pqu" in '' | *[!0-9]*) _pqu=0 ;; esac
   echo "probe_queries=$_pq"
+  echo "probe_upstream=$_pqu"
   echo "ip_mode_effective=$(ip_mode_applied)"
   echo "version=$(sed -n 's/^version=//p' "$MODPROP" 2>/dev/null)"
   echo "setting_HOTSPOT_DNS=$HOTSPOT_DNS"
@@ -425,7 +442,7 @@ cmd_poll() {
   hs_summary
   echo "@@METRICS@@"
   fetch_metrics_json || echo "{}"
-  unset _now _dp _started _tick _res _pq
+  unset _now _dp _started _tick _res _pq _pqu
 }
 
 # ── update: blocklist download, run detached ────────────────────────────────
@@ -566,10 +583,16 @@ cmd_ipmode_set() { # ipv4 | compat | dual
   if [ "$1" != "ipv4" ] && [ -z "$(watchdog_pid)" ]; then
     echo "ok=0"; echo "error=watchdog is not running - reboot first"; return 1
   fi
-  set_setting IP_MODE "$1" || { echo "ok=0"; echo "error=could not write settings"; return 1; }
+  # Apply first, save after: the watchdog applies a mode it finds in the
+  # settings and not in place yet, and both at once doubled the rules.
   _was=$(ip_mode_applied)
   IP_MODE=$1
   apply_ip_mode
+  if ! set_setting IP_MODE "$1"; then
+    IP_MODE=${_was%-limited}
+    apply_ip_mode
+    echo "ok=0"; echo "error=could not write settings"; return 1
+  fi
   _restarted=0
   if [ "$APPLY_RESTART" = "1" ] && is_listening && [ -n "$(watchdog_pid)" ]; then
     log_info "restarting dnscrypt-proxy for the new IP mode"
@@ -728,6 +751,7 @@ cmd_pause() { # <minutes 1-240>
   echo $(( $(mono_now) + $1 * 60 )) > "$PAUSE_FILE"
   rules_remove_dns
   hotspot_teardown
+  wake_watchdog
   log_warn "protection PAUSED for $1 min - DNS goes out unencrypted until it resumes"
   echo "paused_left=$(pause_left)"
   echo "ok=1"
@@ -740,6 +764,7 @@ cmd_resume() {
     [ "$QUIC_BLOCK" = "1" ] && rules_install_quic
   fi
   hotspot_sync
+  wake_watchdog
   log_info "protection resumed"
   echo "ok=1"
 }
@@ -760,6 +785,7 @@ cmd_set() { # <KEY> <VALUE>
     if [ "$2" = "1" ]; then rules_install_quic; else rules_remove_quic; fi
   fi
   case "$1" in HOTSPOT_*) hotspot_sync ;; esac
+  wake_watchdog
   log_info "setting changed via WebUI: $1=$2"
   echo "$1=$2"
   echo "ok=1"
@@ -833,6 +859,7 @@ cmd_resolvers_set() { # <csv>
     # The daemon would not come up with the new servers: put the old
     # config back rather than leave DNS to the failsafe.
     mv -f "$BACKUP_DIR/dnscrypt-proxy.toml.bak" "$CONFIG"
+    toml_perms
     mirror_to_sd dnscrypt-proxy.toml
     log_warn "dnscrypt-proxy did not start with the new resolvers - restored the previous ones"
     stop_daemon

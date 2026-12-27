@@ -56,6 +56,7 @@ P_DNAT_TCP="^-A OUTPUT -p tcp( -m tcp)? --dport 53 -j DNAT --to-destination $_RX
 P_GUARD_UDP='^-A OUTPUT ! -o lo -p udp( -m udp)? --dport 53 -j DROP$'
 P_GUARD_TCP='^-A OUTPUT ! -o lo -p tcp( -m tcp)? --dport 53 -j DROP$'
 P_R6_UDP='^-A OUTPUT -p udp( -m udp)? --dport 53 -j REDIRECT --to-ports 5354$'
+P_R6_TCP='^-A OUTPUT -p tcp( -m tcp)? --dport 53 -j REDIRECT --to-ports 5354$'
 # QUIC block. P_QUIC_OWN is a form only the 2.1.20-r3 test builds put in
 # (an owner match meant to let kernel WireGuard through - measured on the
 # phone: kernel WireGuard packets match it too); it is replaced.
@@ -242,7 +243,19 @@ $S4F" "$P_BOOT_OLD" || return 0
 #   nat OUTPUT:    [bootstrap RETURNs] [udp DNAT] [tcp DNAT] ...
 #   filter OUTPUT: [bootstrap ACCEPTs] [udp DROP] [tcp DROP] ...
 # -----------------------------------------------------------------
+# One at a time: an IP mode switch from the WebUI and the watchdog's own
+# repair both found a rule missing and both inserted it. Pause is looked at
+# inside the lock too: pressed while the watchdog was between "not paused"
+# and its repair, the redirect came back during the pause (and the other way
+# round at resume).
+DNS_LOCK="$STATE_DIR/dns_rules.lock"
 rules_install_dns() {
+  _pid_lock "$DNS_LOCK"
+  is_paused || _rules_install_dns
+  rm -rf "$DNS_LOCK" 2>/dev/null
+  ipt_snap_stale
+}
+_rules_install_dns() {
   ipt_snap_stale
   _BI=$(boot_ips)
   _boot_old_del "$_BI"
@@ -331,7 +344,13 @@ rules_install_dns() {
 # listening on - which looks exactly like "no internet" and does not
 # heal on reboot.
 # -----------------------------------------------------------------
-rules_remove_dns() {
+rules_remove_dns() { # [paused] = only if the pause is still on
+  _pid_lock "$DNS_LOCK"
+  if [ "$1" != "paused" ] || is_paused; then _rules_remove_dns; fi
+  rm -rf "$DNS_LOCK" 2>/dev/null
+  ipt_snap_stale
+}
+_rules_remove_dns() {
   ipt_snap_stale
   iptables -t nat -D OUTPUT -p tcp --dport 53 -j DNAT --to-destination "$DNS_REDIR" 2>/dev/null
   iptables -t nat -D OUTPUT -p udp --dport 53 -j DNAT --to-destination "$DNS_REDIR" 2>/dev/null
@@ -365,11 +384,12 @@ rules_dns_present() {
   # touching nat and vice versa - a VPN going up or down does exactly
   # that - so testing only the redirect would leave the leak guard
   # missing indefinitely without anyone noticing. Read from the lock-free
-  # snapshot (r17).
+  # snapshot (r17). UDP and TCP: until 2.1.22-r1 a TCP rule that went
+  # missing alone was never put back.
   ipt_snap
-  sn_has "$S4N" "$P_DNAT_UDP" || return 1
+  sn_has "$S4N" "$P_DNAT_UDP" && sn_has "$S4N" "$P_DNAT_TCP" || return 1
   if have_owner_match; then
-    sn_has "$S4F" "$P_GUARD_UDP" || return 1
+    sn_has "$S4F" "$P_GUARD_UDP" && sn_has "$S4F" "$P_GUARD_TCP" || return 1
     # 2.1.20-r1: Wi-Fi login exception and the marked bootstrap rule
     # (an update from 2.1.20 reinstalls once and drops the old form)
     sn_has "$S4N" "$P_CAPJ_UDP" || return 1
@@ -387,9 +407,9 @@ $S4F" "$P_BOOT_DNSSB" && return 1
 $S4F" "$P_BOOT_OLD" && return 1
     fi
   fi
-  sn_has "$S6F" "$P_GUARD_UDP" || return 1
+  sn_has "$S6F" "$P_GUARD_UDP" && sn_has "$S6F" "$P_GUARD_TCP" || return 1
   if ip6_redirect_wanted && have_ip6_nat; then
-    sn_has "$S6N" "$P_R6_UDP" || return 1
+    sn_has "$S6N" "$P_R6_UDP" && sn_has "$S6N" "$P_R6_TCP" || return 1
     have_owner_match && { sn_has "$S6N" "$P_CAPJ_UDP" || return 1; }
   fi
   return 0
@@ -426,15 +446,32 @@ _quic_fam() { # <iptables|ip6tables> <snapshot>
     "$1" -D OUTPUT -p udp --dport 443 $QUIC_OWN -j DROP 2>/dev/null; ipt_snap_stale
   fi
 }
+_quic_done() { # <snapshot>: nothing to write (an unreadable table counts too: no blind second insert)
+  [ -z "$1" ] || { sn_has "$1" "$P_QUIC_PLAIN" && ! sn_has "$1" "$P_QUIC_OWN"; }
+}
 rules_install_quic() {
-  # Called every tick: checked on the snapshot, written only when missing
+  # Checked on the snapshot, written only when missing - and then under the
+  # lock with a new look at the rules and at the setting: the WebUI and the
+  # watchdog could both insert it, or put it back right after "off".
   ipt_snap
-  _quic_fam iptables "$S4F"
-  ipt_snap
-  _quic_fam ip6tables "$S6F"
+  _quic_done "$S4F" && _quic_done "$S6F" && return 0
+  _pid_lock "$DNS_LOCK"
+  if ! grep -q '^QUIC_BLOCK=0' "$CONF" 2>/dev/null; then
+    ipt_snap_stale; ipt_snap
+    _quic_done "$S4F" || _quic_fam iptables "$S4F"
+    _quic_done "$S6F" || _quic_fam ip6tables "$S6F"
+  fi
+  rm -rf "$DNS_LOCK" 2>/dev/null
+  ipt_snap_stale
 }
 
 rules_remove_quic() {
+  _pid_lock "$DNS_LOCK"
+  ipt_snap_stale
+  _rules_remove_quic
+  rm -rf "$DNS_LOCK" 2>/dev/null
+}
+_rules_remove_quic() {
   ipt_snap
   sn_has "$S4F" "$P_QUIC_OWN" && { iptables -D OUTPUT -p udp --dport 443 $QUIC_OWN -j DROP 2>/dev/null; ipt_snap_stale; }
   sn_has "$S4F" "$P_QUIC_PLAIN" && { iptables -D OUTPUT -p udp --dport 443 -j DROP 2>/dev/null; ipt_snap_stale; }
@@ -488,19 +525,10 @@ HS_LOCK="$STATE_DIR/hotspot.lock"
 # The watchdog and a WebUI switch can rebuild the chains at the same
 # moment; a flush from one in the middle of the other's refill showed up as
 # "repairing" (and could double rules until the next tick). One at a time.
-# A lock older than ~3 s belongs to something that died: taken over.
-_hs_lock() {
-  _lw=0
-  while ! mkdir "$HS_LOCK" 2>/dev/null; do
-    _lw=$((_lw + 1))
-    if [ "$_lw" -ge 30 ]; then
-      rm -rf "$HS_LOCK"; mkdir "$HS_LOCK" 2>/dev/null; break
-    fi
-    sleep 0.1 2>/dev/null || sleep 1
-  done
-  unset _lw
-}
-_hs_unlock() { rmdir "$HS_LOCK" 2>/dev/null; }
+# The rules are read again after the lock: a picture from before it may not
+# show what the other one has just written (doubled jump after Resume).
+_hs_lock() { _pid_lock "$HS_LOCK"; ipt_snap_stale; }
+_hs_unlock() { rm -rf "$HS_LOCK" 2>/dev/null; ipt_snap_stale; }
 
 _hs_conf() { # <KEY> -> 0|1 (default 0)
   _hv=$(sed -n "s/^$1=\([01]\).*/\1/p" "$CONF" 2>/dev/null | tail -n 1)
@@ -561,6 +589,7 @@ _hs_reject() { # <cmd> <iface> <proto> <port>
 _hs_hook() { # <cmd> <table> <parent> <chain>
   ipt_snap
   _hk_s=$(_hs_dump "$1" "$2")
+  [ -n "$_hk_s" ] || return 0   # not readable now: "no jump" would be a guess
   if ! sn_chain "$_hk_s" "$4"; then
     "$1" -t "$2" -N "$4" 2>/dev/null; ipt_snap_stale
   fi
@@ -848,9 +877,10 @@ cap_teardown() {
 # dumpsys connectivity lines -> "netId:iface:login|checking" for every
 # Wi-Fi / Ethernet network with INTERNET, not restricted, not VALIDATED.
 # "login" = Android found a login page (CAPTIVE_PORTAL), "checking" = not
-# decided yet (or no internet there at all).
+# decided yet (or no internet there at all). ANSWERED is passed on.
 cap_parse() {
   while IFS= read -r _l; do
+    [ "$_l" = ANSWERED ] && { echo ANSWERED; continue; }
     case "$_l" in *"NetworkAgentInfo{network{"*) ;; *) continue ;; esac
     case "$_l" in *"Transports: "*) ;; *) continue ;; esac
     case "$_l" in *"Capabilities: "*) ;; *) continue ;; esac
@@ -891,12 +921,16 @@ cap_parse() {
   unset _l _tr _caps _nid _if _k _d _dl _a _ifs
 }
 
+# All of them on one line. Returns 1 when Android gave no answer: that is
+# not "no such network" (see conn_agents).
 cap_detect() {
-  if command -v timeout >/dev/null 2>&1; then
-    timeout 10 dumpsys connectivity 2>/dev/null
-  else
-    dumpsys connectivity 2>/dev/null
-  fi | grep '^ *NetworkAgentInfo{' | cap_parse | sort -u
+  _cd=$(conn_agents | cap_parse | sort -u)
+  case "$_cd" in *ANSWERED*) ;; *) unset _cd; return 1 ;; esac
+  _co=""
+  for _ce in $_cd; do [ "$_ce" = ANSWERED ] || _co="$_co${_co:+ }$_ce"; done
+  echo "$_co"
+  unset _cd _co _ce
+  return 0
 }
 
 # Cheap change detector, read every tick: netd adds an "explicit" rule
@@ -949,8 +983,7 @@ CAP_PREF=4950
 CAP_RULES_FILE="$STATE_DIR/captive_rules"
 CAP_UIDS_FILE="$STATE_DIR/captive_uids"
 CAP_NETSTACK_UID=1073
-CAP_IP="${DNSC_IP:-/system/bin/ip}"
-[ -x "$CAP_IP" ] || CAP_IP=ip
+CAP_IP=$SYS_IP
 CAP_PM="${DNSC_PM:-pm}"
 
 # Android's network check + the login app(s), sorted. The package manager
@@ -1061,15 +1094,23 @@ cap_routes_clear() {
 # login), and every CAP_RECHECK seconds otherwise.
 #
 # A network that is only "being checked" stays open for CAP_WINDOW seconds
-# from the moment it was first seen unvalidated - long enough for Android's
+# from the moment it was first seen unvalidated, or stopped being a login
+# page (Android checks once more after the login) - long enough for Android's
 # check to find a login page (then it stays open as "login" until Android
 # has validated it). A network Android never validates although it works
 # (blocked check servers, "partial connectivity", a LAN without internet)
 # goes back to normal after that: the proxy answers every app again.
 #
+# No answer from dumpsys (busy system): what was open stays open, except a
+# network that netd no longer has, and the next tick asks again. Up to
+# 2.1.22-r1 that closed the login page for up to CAP_RECHECK seconds.
+#
 # $CAP_FILE: 1 signature  2 time of the last dumpsys  3 open list (shown)
 #            4 every unvalidated network seen  5 first seen "netId=epoch ..."
 CAP_FAST_UNTIL=0
+CAP_ARMED=""      # signature the fast checks were last started for
+CAP_BUSY=1        # 1 = the next tick has to look again (read by service.sh)
+CAP_RETRY=0       # 1 = dumpsys did not answer, ask at the next tick
 CAP_WINDOW=${DNSC_CAP_WINDOW:-90}
 cap_sync() {
   have_owner_match || return 0
@@ -1092,15 +1133,27 @@ cap_sync() {
   [ "$_cs_ot" -gt "$_cs_now" ] && _cs_ot=0   # a wall-clock time from an older version
   _cs_ran=0
   if [ "$_cs_had" = 0 ] || [ "$_cs_sig" != "$_cs_osig" ] || [ -n "$_cs_old" ] || \
-     [ $((_cs_now - _cs_ot)) -ge "$CAP_RECHECK" ] || [ "$(mono_now)" -lt "$CAP_FAST_UNTIL" ]; then
+     [ $((_cs_now - _cs_ot)) -ge "$CAP_RECHECK" ] || [ "$(mono_now)" -lt "$CAP_FAST_UNTIL" ] || \
+     [ "$CAP_RETRY" = 1 ]; then
     # Before boot_completed there is no system_server to ask.
     if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
       # a network came or went (not the first look after boot): Android
-      # checks it within seconds - look every 2 s for a while
-      [ "$_cs_had" = 1 ] && [ "$_cs_sig" != "$_cs_osig" ] && \
+      # checks it within seconds - look every 2 s for a while. Once per
+      # change: without an answer the old signature stays in the file.
+      if [ "$_cs_had" = 1 ] && [ "$_cs_sig" != "$_cs_osig" ] && [ "$_cs_sig" != "$CAP_ARMED" ]; then
         CAP_FAST_UNTIL=$(( $(mono_now) + CAP_FAST ))
-      _cs_det=$(cap_detect | awk '{ printf "%s%s", (NR > 1 ? " " : ""), $0 }')
-      _cs_ran=1
+      fi
+      CAP_ARMED=$_cs_sig
+      if _cs_x=$(cap_detect); then
+        _cs_det=$_cs_x; _cs_ran=1; CAP_RETRY=0
+      else
+        CAP_RETRY=1
+        _cs_x=""
+        for _cs_e in $_cs_det; do
+          case " $_cs_sig" in *" $(printf '0x%x' $(( ${_cs_e%%:*} + 65536 ))) "*) _cs_x="$_cs_x${_cs_x:+ }$_cs_e" ;; esac
+        done
+        _cs_det=$_cs_x
+      fi
     fi
   fi
   # first-seen times, open list
@@ -1112,9 +1165,9 @@ cap_sync() {
       [ "${_cs_x%%=*}" = "$_cs_n" ] && { _cs_t=${_cs_x#*=}; break; }
     done
     case "$_cs_t" in '' | *[!0-9]*) _cs_t=$_cs_now ;; esac
-    [ "$_cs_t" -gt "$_cs_now" ] && _cs_t=$_cs_now
-    _cs_nfs="$_cs_nfs${_cs_nfs:+ }$_cs_n=$_cs_t"
     _cs_k=${_cs_e%%;*}; _cs_k=${_cs_k##*:}
+    [ "$_cs_t" -gt "$_cs_now" ] || [ "$_cs_k" = login ] && _cs_t=$_cs_now
+    _cs_nfs="$_cs_nfs${_cs_nfs:+ }$_cs_n=$_cs_t"
     if [ "$_cs_k" = login ] || [ $((_cs_now - _cs_t)) -lt "$CAP_WINDOW" ]; then
       _cs_want="$_cs_want${_cs_want:+ }$_cs_e"
     fi
@@ -1138,12 +1191,23 @@ cap_sync() {
   [ "$_cf_changed" = 1 ] && ipt_snap_stale
   # routing part: only while the redirect itself is in place (a failsafe
   # or a pause means plain DNS for everyone - nothing to keep out then)
+  # (looked at again under the lock: Pause may have come meanwhile)
   _cs_v6=0; [ -n "$_cs_m6" ] && _cs_v6=1
-  if sn_has "$S4N" "$P_DNAT_UDP" && [ -n "$_cs_want" ]; then
-    _cap_routes_apply "$(_cap_routes_want "$_cs_want" "$_cs_v6")"
+  if [ -n "$_cs_want" ]; then
+    _pid_lock "$DNS_LOCK"
+    ipt_snap_stale; ipt_snap
+    if ! is_paused && sn_has "$S4N" "$P_DNAT_UDP"; then
+      _cap_routes_apply "$(_cap_routes_want "$_cs_want" "$_cs_v6")"
+    else
+      cap_routes_clear
+    fi
+    rm -rf "$DNS_LOCK" 2>/dev/null
   else
     cap_routes_clear
   fi
+
+  CAP_BUSY=0
+  if [ -n "$_cs_want" ] || [ "$CAP_RETRY" = 1 ] || [ ! -f "$CAP_FILE" ]; then CAP_BUSY=1; fi
 
   _cs_lw=$(printf '%s' "$_cs_want" | sed 's/;[^ ]*//g')
   _cs_lo=$(printf '%s' "$_cs_old" | sed 's/;[^ ]*//g')

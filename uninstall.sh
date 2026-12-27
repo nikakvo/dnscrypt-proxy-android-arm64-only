@@ -1,16 +1,46 @@
 #!/system/bin/sh
 
+# The root manager runs this early in the boot, before the settings service
+# and the storage exist, and removes the module folder right after. So it
+# must not need any module file, and the work is done in the background:
+#   1. once Android answers: processes, firewall, Private DNS, /data/adb
+#   2. once the phone was unlocked: the folder on the internal storage
+# Up to 2.1.22-r1 it waited 60 s for both and then went on regardless: a
+# slow boot (after a system update) lost the Private DNS setting, and a
+# phone unlocked later kept the folder.
+
+MODID="dnscrypt-proxy-android"
+DATA_DIR="/data/adb/dnscrypt-proxy"
+BOOT_WAIT=1800      # s; the first boot after a system update takes minutes
+UNLOCK_WAIT=86400   # s; the storage opens only with the first unlock
+
+pdns_get() { settings get global private_dns_mode 2>/dev/null </dev/null; }
+
+# "settings get" prints the value ("null" when never set) only when the
+# service is up; before that it prints nothing or an error.
+system_ready() {
+  [ "$(getprop sys.boot_completed)" = "1" ] || return 1
+  case "$(pdns_get)" in off | opportunistic | hostname | null) return 0 ;; esac
+  return 1
+}
+
+storage_ready() { [ -d /storage/emulated/0/Android ] || [ -d /data/media/0/Android ]; }
+
+# Flashed again while this was waiting? Then everything belongs to the new
+# installation and nothing may be removed.
+installed_again() {
+  [ -d "/data/adb/modules_update/$MODID" ] && return 0
+  [ -f "/data/adb/modules/$MODID/module.prop" ] && [ ! -f "/data/adb/modules/$MODID/remove" ]
+}
+
 (
-# -----------------------------------------------
-# Wait until system is fully booted and storage is accessible
-# -----------------------------------------------
 WAIT=0
-while [ "$(getprop sys.boot_completed)" != "1" ] || \
-      [ ! -d "/storage/emulated/0/Android" ]; do
-  sleep 1
-  WAIT=$((WAIT + 1))
-  [ "$WAIT" -ge 60 ] && break
+until system_ready; do
+  [ "$WAIT" -ge "$BOOT_WAIT" ] && break
+  sleep 2
+  WAIT=$((WAIT + 2))
 done
+installed_again && exit 0
 
 DNS_REDIR="127.0.0.1:5354"
 # current (2.1.20-r4) and older (Quad9 + DNS.SB) bootstrap addresses
@@ -169,35 +199,45 @@ resetprop --delete net.ipv6.conf.lo.disable_ipv6          2>/dev/null
 
 # ===============================================
 # STEP 6: Restore Private DNS to whatever it was BEFORE install.
-# r10 always wrote "opportunistic", which silently changed the setting
-# for anyone who had deliberately turned it off.
+# Only the module's own value ("off") is replaced: anything else was chosen
+# by the user after the install and stays. The record is deleted only after
+# the restored value was read back.
 # ===============================================
 # r22 keeps it in backup/; r21 and older at the top of /data/adb.
-PREV_PDNS_FILE="/data/adb/dnscrypt-proxy/backup/prev-private-dns"
+PREV_PDNS_FILE="$DATA_DIR/backup/prev-private-dns"
 [ -f "$PREV_PDNS_FILE" ] || PREV_PDNS_FILE="/data/adb/dnscrypt-prev-private-dns"
-if [ -f "$PREV_PDNS_FILE" ]; then
-  PREV=$(tr -d '[:space:]' 2>/dev/null < "$PREV_PDNS_FILE")
-  case "$PREV" in
-    off | opportunistic | hostname) settings put global private_dns_mode "$PREV" 2>/dev/null ;;
+PREV=$(tr -d '[:space:]' 2>/dev/null < "$PREV_PDNS_FILE")
+case "$PREV" in off | opportunistic | hostname) ;; *) PREV=opportunistic ;; esac
+PDNS_OK=0
+_n=0
+while [ "$_n" -lt 5 ]; do
+  case "$(pdns_get)" in
+    "$PREV") PDNS_OK=1; break ;;
+    off | null) settings put global private_dns_mode "$PREV" >/dev/null 2>&1 </dev/null
+                [ "$(pdns_get)" = "$PREV" ] && { PDNS_OK=1; break; } ;;
+    opportunistic | hostname) PDNS_OK=1; break ;;
   esac
-  rm -f "$PREV_PDNS_FILE"
+  sleep 2
+  _n=$((_n + 1))
+done
+unset _n
+
+# ===============================================
+# STEP 7: Remove the runtime and config directory
+# ===============================================
+installed_again && exit 0
+if [ "$PDNS_OK" -eq 1 ]; then
+  rm -rf "$DATA_DIR"
 else
-  settings put global private_dns_mode opportunistic 2>/dev/null
+  # Android did not take the value: keep the record, a later installation
+  # still knows what it was. Everything else goes.
+  mkdir -p "$DATA_DIR/backup"
+  echo "$PREV" > "$DATA_DIR/backup/prev-private-dns"
+  for _f in "$DATA_DIR"/* "$DATA_DIR"/.[!.]*; do
+    [ "$_f" = "$DATA_DIR/backup" ] || rm -rf "$_f"
+  done
+  echo "uninstall: Private DNS could not be set back to $PREV" > "$DATA_DIR/backup/uninstall.log"
 fi
-
-# ===============================================
-# STEP 7: Remove runtime and config directories
-# ===============================================
-rm -rf /data/adb/dnscrypt-proxy
-
-rm -rf /storage/emulated/0/dnscrypt-proxy
-rm -rf /sdcard/dnscrypt-proxy
-rm -rf /data/media/0/dnscrypt-proxy
-rm -rf /mnt/runtime/default/emulated/0/dnscrypt-proxy
-rm -rf /mnt/runtime/full/emulated/0/dnscrypt-proxy
-rm -rf /mnt/runtime/read/emulated/0/dnscrypt-proxy
-rm -rf /mnt/runtime/write/emulated/0/dnscrypt-proxy
-rm -rf /storage/self/primary/dnscrypt-proxy
 
 # ===============================================
 # STEP 8: Logs, settings and state of r21 and older (r22 keeps them all
@@ -210,4 +250,24 @@ rm -f /data/adb/dnscrypt-action.log
 rm -f /data/adb/dnscrypt-proxy-android.conf
 rm -rf /data/adb/dnscrypt-proxy-state
 
-) &
+# ===============================================
+# STEP 9: The folder on the internal storage, after the first unlock
+# ===============================================
+WAIT=0
+until storage_ready; do
+  [ "$WAIT" -ge "$UNLOCK_WAIT" ] && exit 0
+  sleep 10
+  WAIT=$((WAIT + 10))
+done
+installed_again && exit 0
+rm -rf /storage/emulated/0/dnscrypt-proxy
+rm -rf /sdcard/dnscrypt-proxy
+rm -rf /data/media/0/dnscrypt-proxy
+rm -rf /mnt/runtime/default/emulated/0/dnscrypt-proxy
+rm -rf /mnt/runtime/full/emulated/0/dnscrypt-proxy
+rm -rf /mnt/runtime/read/emulated/0/dnscrypt-proxy
+rm -rf /mnt/runtime/write/emulated/0/dnscrypt-proxy
+rm -rf /storage/self/primary/dnscrypt-proxy
+) </dev/null >/dev/null 2>&1 &
+
+exit 0

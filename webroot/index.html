@@ -682,7 +682,7 @@ const CTL = 'sh ' + MODDIR + '/ctl.sh';
 
 // Hidden from the query lists: the watchdog's own health checks. They are
 // real DNS queries, so dnscrypt-proxy's totals still include them.
-const PROBE_NAMES = new Set(['dnscrypt-probe.invalid', 'example.com']);
+const isProbe = d => d === 'dnscrypt-probe.invalid' || /^dnsc-probe-\d{10}\.example\.com$/.test(d || '');
 
 // ═════════════════════════════════════════════════════════════════════════
 // Root bridge. Managers expose ksu.exec in two shapes: the callback form
@@ -1012,7 +1012,7 @@ function fmtSnap(iso) {
 
 function nxCount(m) {
   if (m.nxdomain_queries != null) return m.nxdomain_queries;
-  return (m.recent_queries || []).filter(q => (q.response_code || '').toUpperCase() === 'NXDOMAIN').length;
+  return (m.recent_queries || []).filter(q => !isProbe(q.domain) && (q.response_code || '').toUpperCase() === 'NXDOMAIN').length;
 }
 
 function renderDashboard(st, m) {
@@ -1098,7 +1098,7 @@ function renderDashboard(st, m) {
   }
 
   // Top domains
-  const top = (m.top_domains || []).filter(d => !PROBE_NAMES.has(d.domain));
+  const top = (m.top_domains || []).filter(d => !isProbe(d.domain));
   if (!top.length) {
     $('top-body').innerHTML = '<div class="empty">No domain data.</div>';
   } else {
@@ -1110,12 +1110,13 @@ function renderDashboard(st, m) {
   }
 
   // Recent queries
-  _rq = (m.recent_queries || []).filter(e => !PROBE_NAMES.has(e.domain)).reverse();
+  _rq = (m.recent_queries || []).filter(e => !isProbe(e.domain)).reverse();
   renderRecent();
 }
 
 // Recent queries: filter (all / blocked / allowed) and a text search, kept
-// across refreshes. The daemon keeps the last 100 queries in memory.
+// across refreshes. The daemon keeps the last 400 queries in memory, the
+// health checks among them (max_query_log_entries in the toml).
 let _rq = [];
 let _rqFilter = 'all';
 const RQ_BLOCKED = new Set(['REJECT', 'BLOCKED', 'DROP']);
@@ -1136,7 +1137,7 @@ function renderRecent() {
   if (!recent.length) {
     $('recent-body').innerHTML = `<div class="empty">${_rq.length ? 'Nothing matches the filter.' : 'No entries.'}</div>`;
   } else {
-    $('recent-body').innerHTML = recent.map(e => {
+    $('recent-body').innerHTML = recent.slice(0, 100).map(e => {
       const rc = (e.response_code || 'PASS').toUpperCase();
       const { text, cls } = resultLabel(rc);
       return `<div class="d-row" data-d="${esc(e.domain)}" data-s="${esc(text)}" onclick="openSheet(this.dataset.d, this.dataset.s)">
@@ -1171,6 +1172,13 @@ async function poll() {
       m.total_queries = Math.max(m.blocked_queries || 0, m.total_queries - pq);
       (m.query_types || []).forEach(q => { if (q.type === 'A') q.count = Math.max(0, q.count - pq); });
       m._probes = pq;
+    }
+    // The resolution checks ask a new name every time: always a cache miss.
+    const pu = num(st.probe_upstream), cs = m && m.cache_stats;
+    if (cs && cs.cache_misses != null && pu > 0) {
+      cs.cache_misses = Math.max(0, cs.cache_misses - pu);
+      const n = (cs.cache_hits || 0) + cs.cache_misses;
+      cs.cache_hit_ratio = n ? (cs.cache_hits || 0) / n : 0;
     }
     _lastState = st;
     _pauseLeft = num(st.paused_left); _pauseAt = Date.now();
@@ -1309,7 +1317,7 @@ function renderStatus(s) {
   h += row('Listener', v6listen ? '127.0.0.1:5354 · [::1]:5354' : '127.0.0.1:5354', onoff(s.listening) ? 'ok' : 'bad', onoff(s.listening) ? 'open' : 'closed');
 
   const live = { ok: ['ok', 'ok'], silent: ['bad', 'no reply'], unknown: ['skip', 'n/a'] }[s.liveness] || ['skip', s.liveness || '-'];
-  h += row('Liveness check', 'local query every 30s · answered without internet', live[0], live[1]);
+  h += row('Liveness check', 'local query while lookups get no answer · needs no internet', live[0], live[1]);
 
   const res = { ok: ['ok', 'resolving'], noanswer: ['warn', 'no answer'], silent: ['bad', 'no reply'], unknown: ['skip', 'n/a'] }[s.resolving] || ['skip', s.resolving || '-'];
   const resDetail = (s.resolved_ago !== '' ? `last success ${fmtDur(s.resolved_ago)} ago` : 'no success yet') + ` · via ${esc(s.probe_tool || '-')}`;
@@ -1587,7 +1595,7 @@ async function resumeNow() {
 // ═════════════════════════════════════════════════════════════════════════
 let _sheetDomain = '';
 function openSheet(d, status) {
-  if (!d || PROBE_NAMES.has(d)) return;
+  if (!d || isProbe(d)) return;
   _sheetDomain = d;
   $('sheet-dom').textContent = d;
   $('sheet-sub').textContent = status ? `last query: ${status}` : 'from Top Domains';

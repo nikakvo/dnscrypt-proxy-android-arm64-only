@@ -503,6 +503,10 @@ Edit the files here; the module copies any changed file into the real
 location within about a minute. Changing dnscrypt-proxy.toml restarts
 the daemon, changing a list file reloads it without downtime.
 
+dnscrypt-proxy.toml here may only name files in these two folders, with
+logs named *.log. Apps with file access can edit this copy, so a config
+that points anywhere else is not used (the module's log says why).
+
 Why the move: /storage/emulated/0 is FUSE. It mounts late, it is not
 visible to every process at boot, and on an encrypted device it does
 not exist at all until you first unlock the phone. Running the daemon
@@ -532,6 +536,8 @@ set_perm "$MODPATH/sh/tools.sh"         0 0 0755
 set_perm "$MODPATH/sh/resolvers.sh"     0 0 0755
 set_perm "$MODPATH/sh/monitor.sh"       0 0 0755
 chmod 0700 "$DATA_DIR" 2>/dev/null
+# the config and its backups hold the monitoring password
+chmod 0600 "$CONFIG_FILE" "$BACKUP_DIR"/dnscrypt-proxy.toml* 2>/dev/null
 chown 0:0  "$DATA_DIR" 2>/dev/null
 
 # -----------------------------------------------
@@ -596,12 +602,12 @@ FIRST_INSTALL=0
 if [ ! -f "$CONF" ]; then
   cat > "$CONF" << 'CONFEOF'
 # dnscrypt-proxy-android settings
-# Edit, then reboot. This file is never overwritten by updates.
+# Changes apply within seconds. This file is never overwritten by updates.
 
 # How IPv6 is handled. Easiest to change from the WebUI (System tab),
 # which applies it immediately.
-#   ipv4    IPv6 fully off, AAAA blocked. Strongest leak protection.
-#           Default, and what this module always did.
+#   ipv4    IPv6 blocked by the firewall (except the carrier's own VoLTE /
+#           MMS networks), AAAA blocked. Strongest leak protection. Default.
 #   compat  IPv6 on, IPv6 DNS goes through the proxy, AAAA still blocked.
 #           For IPv6-only carriers (464XLAT), where "ipv4" means no
 #           connection at all. Apps keep using IPv4.

@@ -140,6 +140,7 @@ res_apply() { # <name> ... (already validated)
   fi
   mkdir -p "$BACKUP_DIR"; cp -f "$CONFIG" "$BACKUP_DIR/dnscrypt-proxy.toml.bak" 2>/dev/null
   mv -f "$_tmp" "$CONFIG"
+  toml_perms
   mirror_to_sd dnscrypt-proxy.toml
   unset _names _n _tmp _chk
   return 0

@@ -326,14 +326,16 @@ bl_build() {
 
 # ── Download ─────────────────────────────────────────────────────────────────
 # An https list never follows a redirect to plain http (curl): a hijacked
-# redirect could otherwise hand over a different list. The busybox wget
-# fallback cannot check certificates - curl is tried first.
+# redirect could otherwise hand over a different list. busybox wget cannot
+# check certificates, so it is used only on a system without curl: after a
+# failed curl it would take the list from whoever broke the connection.
 bl_fetch() { # <url> <out>
   if command -v curl >/dev/null 2>&1; then
     case "$1" in
-      https://*) curl -sfL --proto =https --proto-redir =https --max-time 300 --connect-timeout 15 --retry 1 "$1" -o "$2" 2>/dev/null && return 0 ;;
-      *)         curl -sfL --max-time 300 --connect-timeout 15 --retry 1 "$1" -o "$2" 2>/dev/null && return 0 ;;
+      https://*) curl -sfL --proto =https --proto-redir =https --max-time 300 --connect-timeout 15 --retry 1 "$1" -o "$2" 2>/dev/null ;;
+      *)         curl -sfL --max-time 300 --connect-timeout 15 --retry 1 "$1" -o "$2" 2>/dev/null ;;
     esac
+    return $?
   fi
   if [ -n "$BB" ]; then
     "$BB" wget -q -T 60 -O "$2" "$1" 2>/dev/null && return 0

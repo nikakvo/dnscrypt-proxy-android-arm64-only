@@ -2,7 +2,7 @@
 # update-blocklist.sh - download the selected blocklist sources and rebuild
 # blocked-names.txt. Started detached by `ctl.sh update start` (the Update
 # button, or the watchdog's auto-update); its output goes to
-# /data/adb/dnscrypt-action.log, which the WebUI shows live.
+# /data/adb/dnscrypt-proxy/logs/action.log, which the WebUI shows live.
 #
 # The real work lives in sh/blocklist.sh.
 

@@ -74,7 +74,7 @@ mon_set() {
     s && /^[ \t]*username[ \t]*=/ { print "username = \"" ENVIRON["MON_U"] "\""; du = 1; next }
     s && /^[ \t]*password[ \t]*=/ { print "password = \"" ENVIRON["MON_P"] "\""; dp = 1; next }
     { print }
-    END { if (s) out_missing() }' "$1" > "$1.mon.$$" && mv -f "$1.mon.$$" "$1"
+    END { if (s) out_missing() }' "$1" > "$1.mon.$$" && chmod 0600 "$1.mon.$$" && mv -f "$1.mon.$$" "$1"
 }
 
 # mon_ensure <toml> [<previous toml>] - the toml gets a usable login:

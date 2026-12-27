@@ -189,15 +189,15 @@
   <p>Browsers like Chrome can do their own DNS-over-HTTPS over QUIC (UDP/443) and skip the phone's DNS entirely. Blocking UDP/443 makes them fall back to normal HTTPS over TCP, which uses the phone's DNS - and therefore this module. Switchable in Settings.</p>
   <p>The block also stops a VPN whose server listens on UDP port 443 (some WireGuard / AmneziaWG servers use it to look like web traffic): kernel WireGuard's own packets pass the same firewall. With such a server, switch <strong>Block QUIC</strong> off. Servers on other ports (Proton uses 51820) are not affected.</p>
   <h3>Watchdog</h3>
-  <p>A background script checks everything every 10 seconds:</p>
+  <p>A background script that sleeps until something happens: a network change, a changed setting or sdcard file, dnscrypt-proxy stopping, or you opening the WebUI. Without any event it still looks now and then:</p>
   <ul>
-    <li><strong>Liveness</strong> every 30 s - a question dnscrypt-proxy answers by itself, without internet. Three missed answers in a row = hung, and it is restarted (at most 5 times in 15 minutes).</li>
-    <li><strong>Resolution</strong> every 60 s - a real lookup through your resolvers. Tells "working" apart from "running, but no upstream".</li>
-    <li><strong>Rules</strong> every tick - Android rebuilds its firewall on every network change or VPN start; missing rules are put back within seconds.</li>
+    <li><strong>Liveness</strong> only while the lookup below gets no answer - a question dnscrypt-proxy answers by itself, without internet. Three missed answers in a row = hung, and it is restarted (at most 5 times in 15 minutes).</li>
+    <li><strong>Resolution</strong> after every network change, every 10 s while the WebUI is open or while DNS does not work, otherwise every minute with the screen on and every 5 minutes with it off - a real lookup of a made-up name through your resolvers. Tells "working" apart from "running, but no upstream"; the banner in the WebUI follows within about 20 s. The status line in the root manager follows within about a minute while the screen is on.</li>
+    <li><strong>Rules</strong> after every network change and whenever something on the phone uses iptables - Android rebuilds its firewall on a network change or VPN start; missing rules are put back within seconds. A rule removed by another app or module is normally back within a few seconds.</li>
   </ul>
   <h3>Failsafe</h3>
   <p>If dnscrypt-proxy cannot be started (at boot: after a 90-second grace period), the redirect is removed so the phone is not left without internet. DNS then goes out <strong>unencrypted</strong> - the banner turns red - and protection comes back by itself the moment the daemon runs again. An intentional restart never triggers the failsafe.</p>
-  <div class="note">The health checks are real DNS queries (about 180 an hour). The dashboard subtracts them from its numbers and hides them from the lists.</div>
+  <div class="note">The health checks are real DNS queries (about 12 an hour with the screen off and 60 with it on, more while the WebUI is open or DNS does not work, none while the phone sleeps). The dashboard subtracts them from its numbers and hides them from the lists.</div>
 </div>
 
 <!-- 4 -->
@@ -225,7 +225,7 @@
   <h3>Numbers and lists</h3>
   <p>Total, Passed, Rejected, NXDomain and healthy Resolvers come from dnscrypt-proxy itself and reset when it restarts. Below: overview, the blocklist, cache, query types, resolver speed, top domains and recent queries.</p>
   <p><strong>Tap any domain</strong> in Top Domains or Recent Queries for <strong>Allow</strong>, <strong>Block</strong> or <strong>Check</strong>. For a name with a parent (<code>ads.tracker.example.com</code>) a second button blocks the parent and everything under it (<code>tracker.example.com</code>); it never offers a bare country suffix like <code>co.uk</code>.</p>
-  <p><strong>Recent Queries</strong> can be narrowed to <strong>Blocked</strong> or <strong>Allowed</strong> answers and filtered by text. dnscrypt-proxy keeps the last 100 queries in memory only - nothing is written to disk. To find what an app still reaches: open the app, then look at Allowed and search for its name or its ad and analytics companies.</p>
+  <p><strong>Recent Queries</strong> can be narrowed to <strong>Blocked</strong> or <strong>Allowed</strong> answers and filtered by text. The list shows the newest 100 of what matches; dnscrypt-proxy keeps the last 400 queries (the hidden health checks among them) in memory only - nothing is written to disk. To find what an app still reaches: open the app, then look at Allowed and search for its name or its ad and analytics companies.</p>
 </div>
 
 <!-- 5 -->
@@ -331,7 +331,7 @@
 <div class="box">
   <h3>Protection</h3>
   <div class="tw"><table>
-    <tr><td>Watchdog</td><td>Process ID and time since its last check. <span class="pill warn">stalled</span> if it has not checked in for 40 s.</td></tr>
+    <tr><td>Watchdog</td><td>Process ID and time since its last check. <span class="pill warn">stalled</span> if it has not checked in for 40 s while this page is open.</td></tr>
     <tr><td>dnscrypt-proxy</td><td>Process ID, uptime, version.</td></tr>
     <tr><td>Listener</td><td>Where dnscrypt-proxy listens: <code>127.0.0.1:5354</code>, plus <code>[::1]:5354</code> in the IPv6 modes.</td></tr>
     <tr><td>Liveness / Resolution</td><td>Last result of the two health checks (<a href="#how" style="color:var(--blue)">section 3</a>).</td></tr>
@@ -420,7 +420,7 @@
   <div class="tw"><table>
     <tr><td>protected</td><td>Rules in place for every tethered interface.</td></tr>
     <tr><td>waiting</td><td>Switched on, no hotspot running. The rules go on within seconds of one starting.</td></tr>
-    <tr><td>repairing</td><td>Android replaced a rule (it rebuilds the firewall when tethering starts or stops); the watchdog puts it back within a tick.</td></tr>
+    <tr><td>repairing</td><td>Android replaced a rule (it rebuilds the firewall when tethering starts or stops); the watchdog puts it back within seconds.</td></tr>
     <tr><td>paused</td><td>Protection is paused - clients get plain DNS too.</td></tr>
   </table></div>
   <div class="note">Pause, failsafe and a stopped daemon affect clients exactly as they affect the phone. The rules sit in their own chains (<code>DNSC_HS_PRE</code>, <code>DNSC_HS_FWD</code>) and are removed completely when both switches are off, and on uninstall.</div>
@@ -445,7 +445,7 @@
       <code>logs/</code> - <code>dnscrypt-proxy.log</code> and <code>action.log</code> (blocklist updates);
       <code>state/</code> - runtime files, cleared at every boot;
       <code>backup/</code> - the config as it was before the last update.</td></tr>
-    <tr><td>/sdcard/dnscrypt-proxy/</td><td>Editable copy: <code>dnscrypt-proxy.toml</code>, <code>custom-blocked-names.txt</code>, <code>allowed-names.txt</code>, IP lists. Changes are copied in within a minute. A config edit is checked first and then restarts the daemon - a config with an error is not used (the current one stays, the Log says why); a list edit reloads it. The monitoring password is masked in this copy (see <a href="#monitor" style="color:var(--blue)">Monitoring page</a>).</td></tr>
+    <tr><td>/sdcard/dnscrypt-proxy/</td><td>Editable copy: <code>dnscrypt-proxy.toml</code>, <code>custom-blocked-names.txt</code>, <code>allowed-names.txt</code>, IP lists. Changes are copied in within a minute. A config edit is checked first and then restarts the daemon - a config with an error is not used (the current one stays, the Log says why); a list edit reloads it. Any app with file access can edit this copy, so its config may only name files in these two folders, logs must end in <code>.log</code> and resolver lists in <code>.md</code>; anything else is refused. Other paths can only be set in the config on /data, with root. The monitoring password is masked in this copy (see <a href="#monitor" style="color:var(--blue)">Monitoring page</a>).</td></tr>
   </table></div>
   <h3>Module settings</h3>
   <p>All of these can be changed in the WebUI. The file is plain <code>KEY=value</code> lines, and only known keys with plain values are accepted.</p>
@@ -538,7 +538,7 @@
   <h3>Updating the module</h3>
   <p>Your settings, custom list, allow list, IP lists (<code>allowed-ips.txt</code>, <code>blocked-ips.txt</code>), chosen resolvers and cached blocklists are kept. The config as it was before the update is kept as <code>/data/adb/dnscrypt-proxy/backup/dnscrypt-proxy.toml.before-update</code> - one file, replaced by each update.</p>
   <h3>Uninstall</h3>
-  <p>Remove the module in your root manager and reboot. Every firewall rule is removed, IPv6 and Android Private DNS are restored to how they were, and the module's files are deleted.</p>
+  <p>Remove the module in your root manager and reboot. Every firewall rule is removed, IPv6 is restored, and the module's files are deleted. Android Private DNS goes back to what it was before the install, unless you changed it yourself since then. The folder on the sdcard is deleted after you unlock the phone.</p>
 </div>
 
 <div class="footer">

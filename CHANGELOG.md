@@ -1,5 +1,28 @@
 # Changelog
 
+## 2.1.22-r2
+
+Clean uninstall on every boot, a status that follows the network, and fixes from a full review of the scripts.
+
+* **Uninstall always finishes** - also after a slow boot or with a locked phone; the sdcard folder goes after you unlock it, and a Private DNS setting you changed yourself stays
+* **Flashing again while an uninstall is still waiting is safe** - nothing of the new install is deleted
+* **Safer config on the sdcard** - a config that would write outside the module's folders is refused, the current one stays and the Log names the setting
+* **The status shows a lost internet connection** - it no longer says "working" because of a cached answer, and follows it within about 20 seconds while the WebUI is open, also when only the DNS servers stop answering
+* **Almost no work in the background** - the watchdog sleeps until something happens (network change, someone using iptables, changed setting or file, dnscrypt-proxy stopping) instead of checking everything every 10 seconds. A firewall rule removed by something else is normally back within a few seconds, TCP rules included
+* **Recent Queries reaches further back** - and the cache hit ratio no longer counts the module's own health checks
+* **No false "Nothing resolves"** - one slow answer is not reported as a problem any more
+* **The status is right on mobile data** - the background check did not recognise the mobile network
+* **Wi-Fi login pages stay open** - also when Android is slow to answer, and after a login that took longer than 90 seconds
+* **The config can be read only by root** - an edit on the sdcard left it open to other users; existing files are repaired at boot
+* **The files on the sdcard are only touched after you unlock the phone** - an edit made shortly before a reboot could be ignored, and the config copy there could stay old after an update
+* **No extra DNS restart after an update** - it happened in the two IPv6 modes about a minute and a half after the first boot
+* **Switching the IP mode is safe at any moment** - the background check could double a firewall rule or, in rare cases, block IPv6 again right after a switch to a mode that allows it
+* **Pause, Resume and the switches always win at once** - in rare cases the background check put the DNS redirect back right after Pause for up to 10 seconds, or doubled a hotspot or QUIC rule until its next look
+* **Blocklists are downloaded only over a checked connection** - if that fails, the last good copy is used
+* dnscrypt-proxy, the resolver lists, your settings and lists are unchanged
+
+---
+
 ## 2.1.22-r1
 
 VoLTE in IPv4 only follows the carrier's network reliably.
