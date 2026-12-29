@@ -1,5 +1,12 @@
 # Changelog
 
+## 2.1.22
+
+* **Works cleanly next to the other modules** - it stops only its own old helper processes, never those of another module
+* **Fresh status when you open the WebUI** - after a long quiet time it could show old numbers for a moment
+
+---
+
 ## 2.1.22-r2
 
 Clean uninstall on every boot, a status that follows the network, and fixes from a full review of the scripts.
@@ -33,7 +40,7 @@ VoLTE in IPv4 only follows the carrier's network reliably.
 
 ---
 
-## 2.1.22
+## 2.1.22 (first build, versionCode 58)
 
 **dnscrypt-proxy updated to the official [2.1.22](https://github.com/DNSCrypt/dnscrypt-proxy/releases/tag/2.1.22) release:**
 

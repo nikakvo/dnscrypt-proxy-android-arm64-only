@@ -51,6 +51,7 @@ health_fresh() {
   while [ "$_hn" -lt 10 ] && [ "$(health_get tick_at)" = "$_ht" ]; do
     sleep 0.1 2>/dev/null || break
     _hn=$((_hn + 1))
+    [ "$_hn" = 5 ] && wake_watchdog ui   # a line can get lost when a read times out
   done
   unset _ht _hn
 }

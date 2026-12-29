@@ -580,10 +580,13 @@ daemon_pid() {
   return 1
 }
 
+# The service.sh of this module, not of another one that has the number now.
 watchdog_pid() {
   _p=$(cat "$WATCHDOG_PIDFILE" 2>/dev/null)
-  if [ -n "$_p" ] && tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline" | grep -q 'service\.sh'; then
-    echo "$_p"; unset _p; return 0
+  if [ -n "$_p" ]; then
+    case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")" in
+      *"/$MODULE_ID/service.sh "*) echo "$_p"; unset _p; return 0 ;;
+    esac
   fi
   unset _p
   return 1

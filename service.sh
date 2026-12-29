@@ -631,9 +631,12 @@ IPV6_HINTED=0
 # Without one of the two watchers the old way takes over: look more often.
 # -----------------------------------------------
 FEED_FILE="$STATE_DIR/watchdog.feeds"
-for _p in $(cat "$FEED_FILE" 2>/dev/null); do   # left over from a killed watchdog
+# Left over from a killed watchdog. Android gives the number of an ended process
+# to another program, and other modules run inotifyd too: only ours is stopped.
+for _p in $(cat "$FEED_FILE" 2>/dev/null); do
   case "$(tr '\0' ' ' 2>/dev/null < "/proc/$_p/cmdline")" in
-    *"monitor rule"* | *inotifyd*) kill "$_p" 2>/dev/null ;;
+    # (busybox cuts its own arguments at the ":")
+    *"$SYS_IP monitor rule "* | *"inotifyd - $DATA_DIR"[:\ ]*) kill "$_p" 2>/dev/null ;;
   esac
 done
 unset _p
@@ -925,6 +928,8 @@ while true; do
 
   # ── Look: port, settings, rules ──
   UPKEEP=0
+  # The WebUI waits a second for a sign of life, and the checks may take longer.
+  [ "$WOKE" = 0 ] && [ "$LST" = 1 ] && [ "$NOW" -lt "$UI_UNTIL" ] && [ "$NOW" -ge "$LOOK_AT" ] && write_health
   if [ "$NOW" -ge "$LOOK_AT" ] || [ "$WOKE" = 1 ]; then
     # settings.conf: inotify tells (LOOK_AT=0), else it is looked at every time
     if [ "$LOOK_AT" = 0 ] || [ "$WOKE" = 1 ] || [ "$NOW" -ge "$FULL_AT" ] || ! alive "$INO_PID"; then
